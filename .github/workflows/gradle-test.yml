@@ -31,14 +31,34 @@ on:
         type: number
         description: 'Number of minutes before the build job times out (default 30)'
         default: 35
+      runner-labels:
+        required: false
+        type: string
+        description: 'JSON array of labels a self-hosted job must match, e.g. ["self-hosted", "ihmc-gpu-server"]'
+        default: '["self-hosted"]'
+      cpus:
+        required: false
+        type: number
+        description: 'CPU limit for a self-hosted job'
+        default: 4
+      max-parallel-forks:
+        required: false
+        type: number
+        description: 'Number of test classes to run at once, each in its own isolated JVM. 0 keeps the category default.'
+        default: 0
+      refresh-dependencies:
+        required: false
+        type: boolean
+        description: 'Re-check every dependency against the remote repositories'
+        default: true
 
 jobs:
   build:
     timeout-minutes: ${{ inputs.timeout-minutes }}
-    runs-on: ${{ inputs.requires-self-hosted && 'self-hosted' || 'ubuntu-22.04' }}
+    runs-on: ${{ inputs.requires-self-hosted && fromJSON(inputs.runner-labels) || 'ubuntu-22.04' }}
     container:
       image: ${{ inputs.requires-self-hosted && 'ihmcrobotics/ihmc-runner-nvidia:1.0.4' || 'ihmcrobotics/ihmc-runner:1.0.1' }}
-      options: ${{ inputs.requires-self-hosted && '--runtime=nvidia --gpus all --cpus 4' || '--cpus 2' }}
+      options: ${{ inputs.requires-self-hosted && format('--runtime=nvidia --gpus all --cpus {0}', inputs.cpus) || '--cpus 2' }}
     steps:
       - name: Add robotlabfiles host mapping for local runners
         if: ${{ inputs.requires-self-hosted }}
@@ -72,8 +92,13 @@ jobs:
         env:
           ROSIE_PERSONAL_ACCESS_TOKEN: ${{ secrets.ROSIE_PERSONAL_ACCESS_TOKEN }}
           CURRENT_REPO: ${{ github.event.repository.name }}
+          SELF_HOSTED: ${{ inputs.requires-self-hosted }}
         run: |
           cd repository-group/$CURRENT_REPO
+          # Checking out repository-group deletes this repo's folder, so keep the LFS files outside of it.
+          if [ "$SELF_HOSTED" = true ]; then
+            git config --local lfs.storage "$RUNNER_TOOL_CACHE/lfs/$CURRENT_REPO"
+          fi
           if [ -n "$ROSIE_PERSONAL_ACCESS_TOKEN" ]; then
             echo "Using PAT in LFS/submodule URLs"
             git config --local lfs.url https://ihmc-rosie:$ROSIE_PERSONAL_ACCESS_TOKEN@gitlfs.ihmc.us/$CURRENT_REPO
@@ -182,17 +207,60 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      # _tool survives between jobs and belongs to a single runner, so it is a safe local cache.
+      - name: Keep the Gradle home on the runner
+        if: ${{ inputs.requires-self-hosted }}
+        run: echo "GRADLE_USER_HOME=$RUNNER_TOOL_CACHE/gradle-home" >> "$GITHUB_ENV"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "8.14.3"
+          cache-disabled: ${{ inputs.requires-self-hosted }}
+
+      # Parallel test JVMs share this job's network and home directory. On one ROS domain they receive
+      # each other's messages, and NativeLibraryLoader crashes when two of them extract a library into
+      # ~/.ihmc/lib at once. Give each test JVM its own domain and home.
+      - name: Isolate parallel test forks
+        if: ${{ inputs.max-parallel-forks > 1 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/fork-isolation" && cd "$RUNNER_TEMP/fork-isolation"
+          cat > ForkIsolation.java <<'EOF'
+          import java.io.File;
+
+          public class ForkIsolation
+          {
+             public static void premain(String args)
+             {
+                long pid = ProcessHandle.current().pid();
+                if (System.getProperty("ros.domain.id") == null)
+                   System.setProperty("ros.domain.id", String.valueOf(1 + pid % 100));
+                File home = new File(System.getProperty("java.io.tmpdir"), "fork-home-" + pid);
+                home.mkdirs();
+                System.setProperty("user.home", home.getAbsolutePath());
+             }
+          }
+          EOF
+          javac ForkIsolation.java
+          echo "Premain-Class: ForkIsolation" > manifest
+          jar cfm fork-isolation.jar manifest ForkIsolation.class
+          echo "allprojects { tasks.withType(Test).configureEach { jvmArgs '-javaagent:$PWD/fork-isolation.jar' } }" > init.gradle
+          echo "FORK_INIT_SCRIPT=$PWD/init.gradle" >> "$GITHUB_ENV"
 
       - name: Gradle test
+        shell: bash # container jobs default to sh, which has no arrays
         env:
           SUBPROJECT: ${{ inputs.subproject }}
           CURRENT_REPO: ${{ github.event.repository.name }}
           TEST_CATEGORY: ${{ inputs.test-category }}
+          MAX_PARALLEL_FORKS: ${{ inputs.max-parallel-forks }}
+          REFRESH_DEPENDENCIES: ${{ inputs.refresh-dependencies }}
         run: |
+          GRADLE_ARGS=()
+          if [ "$REFRESH_DEPENDENCIES" = true ]; then GRADLE_ARGS+=(--refresh-dependencies); fi
+          if [ "$MAX_PARALLEL_FORKS" -gt 0 ]; then GRADLE_ARGS+=("-PmaxParallelForks=$MAX_PARALLEL_FORKS"); fi
+          if [ -n "$FORK_INIT_SCRIPT" ]; then GRADLE_ARGS+=(-I "$FORK_INIT_SCRIPT"); fi
+
           if [ -n "$SUBPROJECT" ]; then
             echo "Using subproject: $SUBPROJECT"
             cd repository-group/$CURRENT_REPO/$SUBPROJECT
@@ -200,7 +268,7 @@ jobs:
             cd repository-group/$CURRENT_REPO
           fi
           
-          gradle test -Pcategory=$TEST_CATEGORY --no-daemon --no-build-cache --refresh-dependencies -PrunningOnCIServer=true -Dorg.gradle.jvmargs="-Xmx4G"
+          gradle test -Pcategory=$TEST_CATEGORY --no-daemon --no-build-cache -PrunningOnCIServer=true -Dorg.gradle.jvmargs="-Xmx4G" "${GRADLE_ARGS[@]}"
 
       - name: Publish Test Report - ${{ inputs.test-category }}
         uses: mikepenz/action-junit-report@v6
